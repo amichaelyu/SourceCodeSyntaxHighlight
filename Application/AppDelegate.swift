@@ -57,7 +57,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return SCSHWrapper.shared.applicationShouldTerminate()
     }
     
+    /// True when macOS launched the app as a login item (it carries keyAELaunchedAsLogInItem in the open event).
+    private var isLaunchedAsLoginItem: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent, event.eventID == kAEOpenApplication else {
+            return false
+        }
+        return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+    }
+    
+    private var settingsWindows: [NSWindow] {
+        return NSApplication.shared.windows.filter { $0.windowController is SettingsSplitWindowController }
+    }
+    
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            // Started in the background at login: bring back the Dock icon and the settings window.
+            NSApplication.shared.setActivationPolicy(.regular)
+            settingsWindows.forEach { $0.makeKeyAndOrderFront(nil) }
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+    
     func applicationDidFinishLaunching(_ aNotification: Notification) {
+        if isLaunchedAsLoginItem {
+            // Run in the background: no window and no Dock icon until the app is opened again.
+            NSApplication.shared.setActivationPolicy(.accessory)
+            settingsWindows.forEach { $0.orderOut(nil) }
+        }
+        
         let utis = handledUTIs
         DispatchQueue.global(qos: .userInitiated).async() {
             for uti in utis {

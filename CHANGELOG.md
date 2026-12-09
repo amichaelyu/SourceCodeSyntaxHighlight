@@ -2,6 +2,13 @@ Changelog
 =======
 
 
+### 2.2.2 (84)
+**This release require macOS 12.0 or later.**
+
+Changes:
+- When launched as a login item the app starts in the background, with no settings window and no Dock icon. Opening the app again brings both back.
+
+
 ### 2.2.1 (83)
 **This release require macOS 12.0 or later.**
 
