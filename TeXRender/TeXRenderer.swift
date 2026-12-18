@@ -91,7 +91,8 @@ enum TeXRenderer {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = (binFolders + ["/usr/bin", "/bin"]).joined(separator: ":")
         // Generated fonts and caches must go to a writable folder inside the sandbox.
-        env["TEXMFVAR"] = outputDir.appendingPathComponent("texmf-var").path
+        // One folder shared by all documents: a per-document one rebuilt the font caches (luaotfload) for every new file.
+        env["TEXMFVAR"] = outputDir.deletingLastPathComponent().appendingPathComponent("texmf-var").path
         process.environment = env
         process.standardInput = FileHandle.nullDevice
         // Keep the console output: early failures (e.g. kpathsea) happen before the .log exists.
