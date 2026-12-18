@@ -27,27 +27,48 @@ import AppKit
 // This object implements the protocol which we have defined. It provides the actual behavior for the service. It is 'exported' by the service to make it available to the process hosting the service over an NSXPCConnection.
 
 class XPCLightRenderService: SCSHBaseXPCService, XPCLightRenderServiceProtocol {
-    lazy var highlightLanguages: [String: [String]] = {
+    /// Languages parsed once per process (a service object is created for every connection, that is every preview).
+    static let highlightLanguages: [String: [String]] = {
+        let log = OSLog(subsystem: Bundle.main.bundleIdentifier!, category: "quicklook.xpc-service")
         guard let file = Bundle.main.url(forResource: "languages", withExtension: "json") else {
-            os_log(.error, log: self.log, "Missing languages.json file on the main Bundle!")
+            os_log(.error, log: log, "Missing languages.json file on the main Bundle!")
             return [:]
         }
         do {
-            return try type(of: self).parseHighlightLanguages(file: file)
+            return try SCSHBaseXPCService.parseHighlightLanguages(file: file)
         } catch {
-            os_log(.error, log: self.log, "Unable to parse %{public}@: %{public}@", file.path, error.localizedDescription)
+            os_log(.error, log: log, "Unable to parse %{public}@: %{public}@", file.path, error.localizedDescription)
             return [:]
         }
     }()
     
+    var highlightLanguages: [String: [String]] {
+        return Self.highlightLanguages
+    }
+    
+    /// True while the settings loaded by init or reloadSettings have not been used by a preview yet.
+    /// Rendering mutates the settings (per-file special settings), so they are reloaded before any later preview.
+    private var hasFreshSettings = true
+    private let settingsLock = NSLock()
+    
     func reloadSettings() {
+        settingsLock.lock()
+        defer {
+            settingsLock.unlock()
+        }
         self.settings = type(of: self).initSettings()
+        hasFreshSettings = true
     }
     
     func colorize(url: URL, refreshingSettings: Bool, withReply reply: @escaping (Data, NSDictionary, Error?) -> Void) {
-        if refreshingSettings {
-            self.reloadSettings()
+        settingsLock.lock()
+        // Settings loaded when the connection was opened (or just reloaded) are still current: no second load.
+        if refreshingSettings && !hasFreshSettings {
+            self.settings = type(of: self).initSettings()
         }
+        hasFreshSettings = false
+        settingsLock.unlock()
+        
         // Log only in debug mode: otherwise every preview creates, appends to and deletes a log file.
         let logFile = self.settings.isDebug ? Self.initLog(forSettings: self.settings) : nil
         defer {

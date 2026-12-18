@@ -93,65 +93,25 @@ extension Settings: SettingsCSS {
         self.isAllSpecialSettingsPopulated = true
         
         // Process files on bundle the application support folder.
-        var enc: String.Encoding = .utf8
-        if let p = serviceBundle.url(forResource: "settings", withExtension: "yaml"), let data = try? String(contentsOf: p, usedEncoding: &enc) {
-            do {
-                if let raw_d = try Yams.load(yaml: data) {
-                    if let d = raw_d as? [String: [String: [String: String]]] {
-                        self.specialSettings = d
-                    } else {
-                        if #available(macOS 13.0, *) {
-                            os_log(OSLogType.error, "Settings %{public}s is not valid!", p.path(percentEncoded: false))
-                        } else {
-                            os_log(OSLogType.error, "Settings %{public}s is not valid!", p.path)
-                        }
-                    }
-                }
-            } catch {
-                if #available(macOS 13.0, *) {
-                    os_log(OSLogType.error, "Settings %{public}s is not valid yaml file!", p.path(percentEncoded: false))
-                } else {
-                    os_log(OSLogType.error, "Settings %{public}s is not valid yaml file!", p.path)
-                }
-                print(error)
-            }
+        if let p = serviceBundle.url(forResource: "settings", withExtension: "yaml"), let d = SpecialSettingsCache.load(p) {
+            self.specialSettings = d
         }
         
         // Process files on support folder.
-        enc = .utf8
-        if let p = supportFolder?.appendingPathComponent("settings.yaml"), let data = try? String(contentsOf: p, usedEncoding: &enc) {
-            do {
-                if let raw_d = try Yams.load(yaml: data) {
-                    if let d = raw_d as? [String: [String: [String: String]]] {
-                        for group in d {
-                            if self.specialSettings[group.key] == nil {
-                                self.specialSettings[group.key] = [:]
-                            }
-                            for item in group.value {
-                                if self.specialSettings[group.key]![item.key] == nil {
-                                    self.specialSettings[group.key]![item.key] = item.value
-                                } else {
-                                    self.specialSettings[group.key]![item.key] = self.specialSettings[group.key]![item.key]?.merging(item.value, uniquingKeysWith: { _, new in
-                                        return new
-                                    })
-                                }
-                            }
-                        }
+        if let p = supportFolder?.appendingPathComponent("settings.yaml"), let d = SpecialSettingsCache.load(p) {
+            for group in d {
+                if self.specialSettings[group.key] == nil {
+                    self.specialSettings[group.key] = [:]
+                }
+                for item in group.value {
+                    if self.specialSettings[group.key]![item.key] == nil {
+                        self.specialSettings[group.key]![item.key] = item.value
                     } else {
-                        if #available(macOS 13.0, *) {
-                            os_log(OSLogType.error, "Settings %{public}s is not valid!", p.path(percentEncoded: false))
-                        } else {
-                            os_log(OSLogType.error, "Settings %{public}s is not valid!", p.path)
-                        }
+                        self.specialSettings[group.key]![item.key] = self.specialSettings[group.key]![item.key]?.merging(item.value, uniquingKeysWith: { _, new in
+                            return new
+                        })
                     }
                 }
-            } catch {
-                if #available(macOS 13.0, *) {
-                    os_log(OSLogType.error, "Settings %{public}s is not valid yaml file!", p.path(percentEncoded: false))
-                } else {
-                    os_log(OSLogType.error, "Settings %{public}s is not valid yaml file!", p.path)
-                }
-                print(error)
             }
         }
         
@@ -314,5 +274,59 @@ extension Settings: SettingsCSS {
         } else {
             return false
         }
+    }
+}
+
+/// Parsed special settings files, kept for the life of the process and re-parsed only when a file changes.
+/// The YAML parsing was repeated on every preview.
+enum SpecialSettingsCache {
+    typealias SpecialSettings = [String: [String: [String: String]]]
+    
+    private static let lock = NSLock()
+    private static var entries: [String: (date: Date?, settings: SpecialSettings?)] = [:]
+    
+    static func load(_ url: URL) -> SpecialSettings? {
+        let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        guard date != nil || FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        if let entry = entries[url.path], entry.date == date {
+            return entry.settings
+        }
+        let settings = parse(url)
+        entries[url.path] = (date: date, settings: settings)
+        return settings
+    }
+    
+    private static func parse(_ p: URL) -> SpecialSettings? {
+        var enc: String.Encoding = .utf8
+        guard let data = try? String(contentsOf: p, usedEncoding: &enc) else {
+            return nil
+        }
+        do {
+            if let raw_d = try Yams.load(yaml: data) {
+                if let d = raw_d as? SpecialSettings {
+                    return d
+                } else {
+                    if #available(macOS 13.0, *) {
+                        os_log(OSLogType.error, "Settings %{public}s is not valid!", p.path(percentEncoded: false))
+                    } else {
+                        os_log(OSLogType.error, "Settings %{public}s is not valid!", p.path)
+                    }
+                }
+            }
+        } catch {
+            if #available(macOS 13.0, *) {
+                os_log(OSLogType.error, "Settings %{public}s is not valid yaml file!", p.path(percentEncoded: false))
+            } else {
+                os_log(OSLogType.error, "Settings %{public}s is not valid yaml file!", p.path)
+            }
+            print(error)
+        }
+        return nil
     }
 }
