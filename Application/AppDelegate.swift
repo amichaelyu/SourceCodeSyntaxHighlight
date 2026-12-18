@@ -65,33 +65,50 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     }
     
-    private var settingsWindows: [NSWindow] {
-        return NSApplication.shared.windows.filter { $0.windowController is SettingsSplitWindowController }
+    /// The settings window, created from the storyboard only when it is shown.
+    private var settingsWindowController: NSWindowController?
+    private var isUTIsWarmupStarted = false
+    
+    /// Show the settings window, loading it the first time.
+    private func showSettingsWindow() {
+        if settingsWindowController == nil {
+            settingsWindowController = NSStoryboard(name: "Storyboard", bundle: nil).instantiateController(withIdentifier: "SettingsWindow") as? NSWindowController
+        }
+        settingsWindowController?.showWindow(nil)
+        settingsWindowController?.window?.makeKeyAndOrderFront(nil)
+        startUTIsWarmup()
     }
     
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            // Started in the background at login: bring back the Dock icon and the settings window.
-            NSApplication.shared.setActivationPolicy(.regular)
-            settingsWindows.forEach { $0.makeKeyAndOrderFront(nil) }
-            NSApplication.shared.activate(ignoringOtherApps: true)
+    /// Load the description and the icon of the supported file types in the background for the settings window.
+    private func startUTIsWarmup() {
+        guard !isUTIsWarmupStarted else {
+            return
         }
-        return true
-    }
-    
-    func applicationDidFinishLaunching(_ aNotification: Notification) {
-        if isLaunchedAsLoginItem {
-            // Run in the background: no window and no Dock icon until the app is opened again.
-            NSApplication.shared.setActivationPolicy(.accessory)
-            settingsWindows.forEach { $0.orderOut(nil) }
-        }
-        
+        isUTIsWarmupStarted = true
         let utis = handledUTIs
         DispatchQueue.global(qos: .userInitiated).async() {
             for uti in utis {
                 uti.initLazyVars(async: false)
                 uti.fetchIcon(async: false)
             }
+        }
+    }
+    
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            // Started in the background at login: bring back the Dock icon and the settings window.
+            NSApplication.shared.setActivationPolicy(.regular)
+            showSettingsWindow()
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+    
+    func applicationDidFinishLaunching(_ aNotification: Notification) {
+        let launchedAsLoginItem = isLaunchedAsLoginItem
+        if launchedAsLoginItem {
+            // Run in the background: no window, no Dock icon and no settings loaded until the app is opened again.
+            NSApplication.shared.setActivationPolicy(.accessory)
         }
         
         // Insert code here to initialize your application
@@ -103,6 +120,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             isAdvancedSettingsVisible = state
         } else {
             isAdvancedSettingsVisible = false
+        }
+        
+        if !launchedAsLoginItem {
+            showSettingsWindow()
         }
         
         let hostBundle = Bundle.main
