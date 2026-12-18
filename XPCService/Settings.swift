@@ -1022,7 +1022,10 @@ class SettingsFormat: SettingsBase, SettingsFormatProtocol, SettingsLSP {
 // MARK: -
 class Settings: SettingsBase {
     /// Current settings version handled by the applications.
-    static let version: Float = 2.4
+    static let version: Float = 2.5
+    
+    /// Default limit of bytes read from a file (0 means no limit).
+    static let defaultMaxData: UInt64 = 1024 * 1024
     
     static let plainUTIs = ["public.unix-executable", "public.data", "public.content", "public.item"]
     
@@ -1102,7 +1105,7 @@ class Settings: SettingsBase {
         }
     }
     
-    dynamic var maxData: UInt64 = 0 {
+    dynamic var maxData: UInt64 = Settings.defaultMaxData {
         didSet {
             requestRefreshOnChanged(oldValue: oldValue, newValue: maxData)
         }
@@ -1163,12 +1166,17 @@ class Settings: SettingsBase {
         self.hgPath = "/usr/bin/hg"
         self.svnPath = "/usr/bin/svn"
         
-        self.maxData = 0
+        self.maxData = Settings.defaultMaxData
         self.convertEOL = false
         
         self.utiSettings = [:]
         
         super.init(settings: settings)
+        
+        if self.version < 2.5 && self.maxData == 0 {
+            // Up to 2.4 no limit was the default and every save stored it: apply the new default.
+            self.maxData = Settings.defaultMaxData
+        }
         
         if let custom_formats = settings[SettingsBase.Key.customizedUTISettings] as? [String: [String: AnyHashable]] {
             for (uti, uti_settings) in custom_formats {

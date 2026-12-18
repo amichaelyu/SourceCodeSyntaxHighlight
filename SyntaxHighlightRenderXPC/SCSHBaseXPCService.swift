@@ -135,36 +135,30 @@ class SCSHBaseXPCService: NSObject {
         return colorize
     }
     
+    /// Maximum number of bytes shown by the hex dump of binary files.
+    static let maxHexDumpData: UInt64 = 256 * 1024
+    
     /// Check if a file has only one line.
-    class func checkOneLineFile(_ url: URL) -> Bool {
-        guard let f = fopen(url.path, "r") else {
+    /// Only the first `limit` bytes are read: a longer first line counts as a one-line file.
+    class func checkOneLineFile(_ url: URL, limit: Int = 1024 * 1024) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
             return false
         }
         defer {
-            fclose(f)
+            try? handle.close()
         }
-        // the smallest multiple of 16 that will fit the byte array for this line
-        var lineCap: Int = 0
-        
-        // a pointer to a null-terminated, UTF-8 encoded sequence of bytes
-        var lineByteArrayPointer: UnsafeMutablePointer<CChar>? = nil
-        defer {
-            if lineByteArrayPointer != nil {
-                free(lineByteArrayPointer!)
-            }
+        guard let data = try? handle.read(upToCount: limit), !data.isEmpty else {
+            return false
         }
-        
-        var bytesRead = getline(&lineByteArrayPointer, &lineCap, f)
-        var lines = 0
-        while (bytesRead > 0) {
-            bytesRead = getline(&lineByteArrayPointer, &lineCap, f)
-            lines += 1
-            if lines > 1 {
-                break
-            }
+        guard let newline = data.firstIndex(of: UInt8(ascii: "\n")) else {
+            return true
         }
-        
-        return lines == 1
+        // One line only if nothing follows the first line break.
+        guard newline == data.index(before: data.endIndex) else {
+            return false
+        }
+        let rest = try? handle.read(upToCount: 1)
+        return rest?.isEmpty ?? true
     }
     
     /// Colorize a source file.
@@ -523,16 +517,16 @@ img {
             guard attributes.isTextual else {
                 var s = ""
                 if custom_settings.isDumpPlainData {
-                    let command: String
-                    if custom_settings.maxData > 0 {
-                        command = "/usr/bin/head -c \(custom_settings.maxData) '\(url.path)' | /usr/bin/xxd"
-                    } else {
-                        command = "/usr/bin/xxd '\(url.path)'"
-                    }
-                    try? "Dumping hex data… \n\t\(command)".appendLine(to: custom_settings.logFile)
+                    // The dump is about four times the size of the data: always limit it.
+                    let limit = custom_settings.maxData > 0 ? min(custom_settings.maxData, self.maxHexDumpData) : self.maxHexDumpData
+                    let fileSize = UInt64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                    try? "Dumping hex data… \n\t/usr/bin/xxd -l \(limit) \(url.path)".appendLine(to: custom_settings.logFile)
                     do {
-                        let r = try ShellTask.runTask(script: command)
-                        if r.isSuccess, let o = r.output() {
+                        let r = try ShellTask.runTask(command: "/usr/bin/xxd", arguments: ["-l", "\(limit)", url.path])
+                        if r.isSuccess, var o = r.output() {
+                            if fileSize > limit {
+                                o += "\n\nOutput truncated: the file (\(fileSize) bytes) exceed the \(limit) bytes limit."
+                            }
                             s = attributes.mimeType + "\n\n" + (custom_settings.format == .rtf ? o :  o.htmlEntitites())
                             custom_settings.isWordWrappedHard = true
                             custom_settings.isWordWrapDefined = true
