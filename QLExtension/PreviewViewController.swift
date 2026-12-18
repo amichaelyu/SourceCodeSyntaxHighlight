@@ -176,18 +176,34 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
             url.path
         )
         
-        do {
+        // Render and parse the RTF away from the main thread: a multi-MB RTF blocked the preview for seconds.
+        DispatchQueue.global(qos: .userInitiated).async {
             let result: RenderResult
-            if TeXSupportedExtensions.contains(url.pathExtension.lowercased()) {
-                // TeX documents are compiled to PDF by the TeXRender service, bypassing the highlight service.
-                switch self.renderTeX(at: url) {
-                case .pdf(let data, let size):
-                    result = .pdf(data: data, size: size)
-                case .failure(let html):
-                    result = .html(code: html, settings: nil)
+            do {
+                if TeXSupportedExtensions.contains(url.pathExtension.lowercased()) {
+                    // TeX documents are compiled to PDF by the TeXRender service, bypassing the highlight service.
+                    switch self.renderTeX(at: url) {
+                    case .pdf(let data, let size):
+                        result = .pdf(data: data, size: size)
+                    case .failure(let html):
+                        result = .html(data: Data(html.utf8), settings: nil)
+                    }
+                } else {
+                    result = try self.renderFile(at: url, refreshingSettings: true)
                 }
+            } catch {
+                os_log(OSLogType.error, log: self.log, "Error processing the file: %{public}s", error.localizedDescription)
+                DispatchQueue.main.async {
+                    handler(error)
+                }
+                return
+            }
+            
+            let attributedText: NSAttributedString?
+            if case .rtf(let data, let settings) = result {
+                attributedText = self.attributedString(rtf: data, settings: settings)
             } else {
-                result = try self.renderFile(at: url, refreshingSettings: true)
+                attributedText = nil
             }
             
             DispatchQueue.main.async {
@@ -198,7 +214,7 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
                     previewRect = self.view.bounds.insetBy(dx: 2, dy: 2)
                 }
                 switch result {
-                case .html(let code, let settings):
+                case .html(let data, let settings):
                     os_log(OSLogType.info, log: self.log, "Preferred content size: %{public}f x %{public}f", settings?.qlWindowSize.width ?? 0, settings?.qlWindowSize.height ?? 0)
                     self.preferredContentSize = settings?.qlWindowSize ?? .zero
                     self.handler = handler
@@ -258,9 +274,10 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
                     self.pdfView?.isHidden = true
                     self.webView?.isHidden = false
 
-                    self.webView?.loadHTMLString(code, baseURL: nil)
+                    // Load the bytes as they are: no decoding to a String and no copies of large documents.
+                    self.webView?.load(data, mimeType: "text/html", characterEncodingName: "utf-8", baseURL: URL(string: "about:blank")!)
                     // handler(nil) // call the handler in the delegate method after complete rendering
-                case .rtf(let data, let settings):
+                case .rtf(_, let settings):
                     self.preferredContentSize = settings?.qlWindowSize ?? .zero
                     if self.textScrollView == nil {
                         let textScrollView = NSScrollView(frame: previewRect)
@@ -300,6 +317,8 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
                         self.textView?.isSelectable = false
                         
                         self.textView?.isGrammarCheckingEnabled = false
+                        // Lay out only the visible part of long documents.
+                        self.textView?.layoutManager?.allowsNonContiguousLayout = true
                         
                         self.textView?.backgroundColor = .clear
                         
@@ -333,24 +352,7 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
                         self.textView?.drawsBackground = false
                     }
                     
-                    var text: NSAttributedString
-                    if let t = NSAttributedString(rtf: data, documentAttributes: nil) {
-                        text = t
-                    } else {
-                        let t: NSMutableAttributedString
-                        os_log(OSLogType.error, log: self.log, "Syntax Highlight: unable to convert data to RTF!")
-                        if let settings = settings, let a: NSAttributedString = "Syntax Highlight: unable to convert data to RTF.\n\n".toRTF(settings: settings) {
-                            t = NSMutableAttributedString(attributedString: a)
-                        } else {
-                            t = NSMutableAttributedString(string: "Syntax Highlight: unable to convert data to RTF.\n\n", attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)])
-                        }
-                        if let s = String(data: data, encoding: .utf8) {
-                            t.append(NSAttributedString(string: s, attributes: [.font: NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)]))
-                        }
-                        text = t
-                    }
-                    
-                    self.textView?.textStorage?.setAttributedString(text)
+                    self.textView?.textStorage?.setAttributedString(attributedText ?? NSAttributedString())
                     
                     handler(nil)
                 case .pdf(let data, let size):
@@ -376,10 +378,25 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
                     }
                 }
             }
-        } catch {
-            os_log(OSLogType.error, log: self.log, "Error processing the file: %{public}s", error.localizedDescription)
-            handler(error)
         }
+    }
+    
+    /// Convert the RTF data, falling back to the raw text with an error message.
+    func attributedString(rtf data: Data, settings: SettingsRendering?) -> NSAttributedString {
+        if let t = NSAttributedString(rtf: data, documentAttributes: nil) {
+            return t
+        }
+        let t: NSMutableAttributedString
+        os_log(OSLogType.error, log: self.log, "Syntax Highlight: unable to convert data to RTF!")
+        if let settings = settings, let a: NSAttributedString = "Syntax Highlight: unable to convert data to RTF.\n\n".toRTF(settings: settings) {
+            t = NSMutableAttributedString(attributedString: a)
+        } else {
+            t = NSMutableAttributedString(string: "Syntax Highlight: unable to convert data to RTF.\n\n", attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)])
+        }
+        if let s = String(data: data, encoding: .utf8) {
+            t.append(NSAttributedString(string: s, attributes: [.font: NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)]))
+        }
+        return t
     }
     
     @available(macOSApplicationExtension 12.0, *)
@@ -403,7 +420,7 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
             let result = try self.renderFile(at: request.fileURL, refreshingSettings: true)
             let r: QLPreviewReply
             switch result {
-            case .html(let code, let settings):
+            case .html(let html, let settings):
                 if settings?.isRenderingSupported ?? false {
                     if settings?.isImage ?? false {
                         os_log(OSLogType.info, log: self.log, "File rendered as image.")
@@ -428,7 +445,7 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
                     } else {
                         os_log(OSLogType.info, log: self.log, "Syntax highlighted in HTML format, content size: %{public}f x %{public}f.", settings?.qlWindowSize.width ?? 0, settings?.qlWindowSize.height ?? 0)
                         r = QLPreviewReply(dataOfContentType: UTType.html, contentSize: settings?.qlWindowSize ?? .zero) { _ in
-                            return code.data(using: .utf8)!
+                            return html
                         }
                     }
                 } else {
@@ -524,7 +541,7 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
     }
     
     enum RenderResult {
-        case html(code: String, settings: SettingsRendering?)
+        case html(data: Data, settings: SettingsRendering?)
         case rtf(data: Data, settings: SettingsRendering?)
         case pdf(data: Data, size: CGSize)
     }
@@ -621,11 +638,11 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
              */
         }) as? XPCLightRenderServiceProtocol else {
             os_log(OSLogType.error, log: self.log, "Syntax Highlight: invalid XPC service!")
-            return RenderResult.html(code: "Syntax Highlight: invalid XPC service.\n\(connettion_error?.localizedDescription ?? "")".toHTML(), settings: nil)
+            return RenderResult.html(data: Data("Syntax Highlight: invalid XPC service.\n\(connettion_error?.localizedDescription ?? "")".toHTML().utf8), settings: nil)
         }
         guard connettion_error == nil else {
             os_log(OSLogType.error, log: self.log, "Syntax Highlight: %{public}s", connettion_error!.localizedDescription)
-            return RenderResult.html(code: "Syntax Highlight: \(connettion_error!.localizedDescription).".toHTML(), settings: nil)
+            return RenderResult.html(data: Data("Syntax Highlight: \(connettion_error!.localizedDescription).".toHTML().utf8), settings: nil)
         }
         
         service.colorize(url: url, refreshingSettings: refreshingSettings) { (response: Data, settings: NSDictionary, error: Error?) in
@@ -641,21 +658,15 @@ class PreviewViewController: NSViewController, QLPreviewingController, WKNavigat
             if settings.format == .rtf {
                 result = RenderResult.rtf(data: response, settings: settings)
             } else {
-                var lossy = false
-                let html = response.decodeToString(lossy: &lossy).trimmingCharacters(in: CharacterSet.newlines)
-                
-                if lossy {
-                    os_log(OSLogType.error, log: self.log, "Some bytes cannot be decoded and have been replaced!")
-                }
-                
-                result = RenderResult.html(code: html, settings: settings)
+                // Passed on as bytes: WebKit decodes the UTF-8 (replacing invalid bytes) without extra copies.
+                result = RenderResult.html(data: response, settings: settings)
             }
         }
         
         if result == nil {
             os_log(OSLogType.error, log: self.log, "Syntax Highlight error!")
         }
-        return result ?? RenderResult.html(code: "Syntax Highlight error.".toHTML(), settings: nil)
+        return result ?? RenderResult.html(data: Data("Syntax Highlight error.".toHTML().utf8), settings: nil)
     }
 }
 
