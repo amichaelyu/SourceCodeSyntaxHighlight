@@ -238,19 +238,29 @@ enum MarkdownRenderer {
         }
         extraArgs.append("--replace-tabs=\(settings.isTabSpacesDefined && settings.tabSpaces > 0 ? settings.tabSpaces : 4)")
 
+        // One highlight process per language instead of one per block: highlight converts several files in batch mode.
+        var groups: [String: [Int]] = [:]
+        for (i, block) in blocks.enumerated() {
+            let lang = block.lang.lowercased()
+            if !plainLanguages.contains(lang) && !highlightBin.isEmpty {
+                groups[lang, default: []].append(i)
+            }
+        }
+        let languages = Array(groups.keys)
         var results = [String?](repeating: nil, count: blocks.count)
         let resultsLock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: blocks.count) { i in
-            let block = blocks[i]
-            let lang = block.lang.lowercased()
-            var html: String? = nil
-            if !plainLanguages.contains(lang) && !highlightBin.isEmpty {
-                html = highlightFragment(code: block.code, language: lang, highlightBin: highlightBin, extraArgs: extraArgs)
-            }
-            let value = html ?? escapeHTML(block.code)
+        DispatchQueue.concurrentPerform(iterations: languages.count) { n in
+            let lang = languages[n]
+            let indexes = groups[lang]!
+            let html = highlightFragments(codes: indexes.map({ blocks[$0].code }), language: lang, highlightBin: highlightBin, extraArgs: extraArgs)
             resultsLock.lock()
-            results[i] = value
+            for (k, i) in indexes.enumerated() {
+                results[i] = html[k]
+            }
             resultsLock.unlock()
+        }
+        for i in results.indices where results[i] == nil {
+            results[i] = escapeHTML(blocks[i].code)
         }
 
         for (i, block) in blocks.enumerated() {
@@ -263,21 +273,34 @@ enum MarkdownRenderer {
 
     /// Run highlight on a code fragment.
     /// - returns: The HTML fragment or nil on error.
-    private static func highlightFragment(code: String, language: String, highlightBin: String, extraArgs: [String]) -> String? {
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("scsh-md-" + UUID().uuidString)
-        do {
-            try code.write(to: tmp, atomically: false, encoding: .utf8)
-        } catch {
-            return nil
-        }
+    private static func highlightFragments(codes: [String], language: String, highlightBin: String, extraArgs: [String]) -> [String?] {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("scsh-md-" + UUID().uuidString, isDirectory: true)
+        let inDir = dir.appendingPathComponent("in", isDirectory: true)
+        let outDir = dir.appendingPathComponent("out", isDirectory: true)
         defer {
-            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(at: dir)
         }
-        let args = ["--out-format=html", "--fragment", "--syntax=\(language)", "--encoding=UTF-8", "--quiet"] + extraArgs + [tmp.path]
+        do {
+            try FileManager.default.createDirectory(at: inDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+            for (i, code) in codes.enumerated() {
+                try code.write(to: inDir.appendingPathComponent("\(i)"), atomically: false, encoding: .utf8)
+            }
+        } catch {
+            return [String?](repeating: nil, count: codes.count)
+        }
+        let files = codes.indices.map { inDir.appendingPathComponent("\($0)").path }
+        let args = ["--out-format=html", "--fragment", "--syntax=\(language)", "--encoding=UTF-8", "--quiet"] + extraArgs + ["--outdir=\(outDir.path)"] + files
         guard let r = run(highlightBin, args), r.status == 0 else {
-            return nil
+            return [String?](repeating: nil, count: codes.count)
         }
-        return String(data: r.output, encoding: .utf8)
+        // Batch mode writes <name>.html for each input file.
+        return codes.indices.map { i in
+            guard let data = try? Data(contentsOf: outDir.appendingPathComponent("\(i).html")) else {
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
+        }
     }
 
     private static func run(_ executable: String, _ arguments: [String]) -> (status: Int32, output: Data)? {
@@ -353,13 +376,34 @@ enum MarkdownRenderer {
         // Keep only the user font settings.
         args += hl.arguments.filter({ $0.hasPrefix("--font=") || $0.hasPrefix("--font-size=") })
 
+        // The stylesheet only depends on the arguments, the inline theme and the theme file: cache it.
+        var key = args.joined(separator: "\u{1}")
+        if temporaryTheme != nil {
+            key = key.replacingOccurrences(of: temporaryTheme!.path, with: "") + "\u{1}" + settings.themeLua
+        } else if let style = args.last(where: { $0.hasPrefix("--style=") }) {
+            let date = (try? URL(fileURLWithPath: String(style.dropFirst("--style=".count))).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            key += "\u{1}\(date?.timeIntervalSince1970 ?? 0)"
+        }
+        themeCSSLock.lock()
+        let cached = themeCSSCache[key]
+        themeCSSLock.unlock()
+        if let css = cached {
+            return css
+        }
+        
         guard let r = run(highlightBin, args), r.status == 0, let css = String(data: r.output, encoding: .utf8) else {
             try? "WARNING: unable to get the style of the theme `\(hl.theme)`.".appendLine(to: logFile)
             return nil
         }
         try? "Markdown code theme (\(light ? "light" : "dark")): \(hl.theme)".appendLine(to: logFile)
+        themeCSSLock.lock()
+        themeCSSCache[key] = css
+        themeCSSLock.unlock()
         return css
     }
+    
+    private static let themeCSSLock = NSLock()
+    private static var themeCSSCache: [String: String] = [:]
 
     private static func pageCSS(settings: SettingsRendering, highlightBin: String, dataDir: String?, rsrcEsc: String, logFile: URL?) -> String {
         let cssUrl = URL(fileURLWithPath: rsrcEsc).appendingPathComponent("highlight/markdown.css")
