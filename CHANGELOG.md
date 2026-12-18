@@ -2,6 +2,19 @@ Changelog
 =======
 
 
+### 2.2.3 (85)
+**This release require macOS 12.0 or later.**
+
+Changes:
+- Files are limited to 1 MB by default (settings saved by earlier versions with no limit get the new default); the hex dump of binary files is always limited (256 KB).
+- `highlight` runs directly instead of through the `colorize.sh` shell pipeline when no preprocessor, EOL conversion or language server is used, and the log file is written only in debug mode.
+- RTF previews are parsed off the main thread and laid out only where visible; HTML is handed to WebKit without extra copies.
+- The settings YAML, `languages.json` and the app `Info.plist` are parsed once per process instead of on every preview.
+- Markdown: one `highlight` run per code block language instead of per block, and the theme stylesheets are cached.
+- TeX: one shared font cache folder, so LuaLaTeX no longer rebuilds its font database for every new document.
+- When launched as a login item, the settings window and the file type icons are not loaded until the app is opened.
+
+
 ### 2.2.2 (84)
 **This release require macOS 12.0 or later.**
 
