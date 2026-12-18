@@ -29,3 +29,7 @@ DerivedData/
 .idea/
 
 .DS_Store
+
+# Xcode caches written next to the sub-projects by xcodebuild
+dos2unix/*/Xcode/
+highlight-wrapper/*/Xcode/
