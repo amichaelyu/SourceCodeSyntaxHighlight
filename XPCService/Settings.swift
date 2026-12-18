@@ -1386,8 +1386,7 @@ class Settings: SettingsBase {
             return uti.UTI
         }
         
-        let bundle = Self.appBundle
-        if let info = bundle.path(forResource: "Info", ofType: "plist"), let dict = NSDictionary(contentsOfFile: info) as? [String: AnyObject] {
+        if let dict = Self.appInfoDictionary {
             
             let search1: (String, [[String: AnyObject]]) -> String? = { identifier, utis in
                 for u in utis {
@@ -1439,6 +1438,14 @@ class Settings: SettingsBase {
         return nil
     }
         
+    /// Info.plist of the application (about 80 KB), parsed once instead of on every preview of a dynamic UTI.
+    static let appInfoDictionary: [String: AnyObject]? = {
+        guard let info = appBundle.path(forResource: "Info", ofType: "plist") else {
+            return nil
+        }
+        return NSDictionary(contentsOfFile: info) as? [String: AnyObject]
+    }()
+    
     func searchUTI(for url: URL) -> String? {
         guard let uti = UTI(URL: url) else {
             return nil
