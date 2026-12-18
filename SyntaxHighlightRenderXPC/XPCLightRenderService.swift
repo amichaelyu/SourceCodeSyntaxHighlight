@@ -45,12 +45,15 @@ class XPCLightRenderService: SCSHBaseXPCService, XPCLightRenderServiceProtocol {
     }
     
     func colorize(url: URL, refreshingSettings: Bool, withReply reply: @escaping (Data, NSDictionary, Error?) -> Void) {
-        let logFile = Self.initLog(forSettings: self.settings)
-        defer {
-            Self.doneLog(logFile, forSettings: self.settings)
-        }
         if refreshingSettings {
             self.reloadSettings()
+        }
+        // Log only in debug mode: otherwise every preview creates, appends to and deletes a log file.
+        let logFile = self.settings.isDebug ? Self.initLog(forSettings: self.settings) : nil
+        defer {
+            if let logFile = logFile {
+                Self.doneLog(logFile, forSettings: self.settings)
+            }
         }
         do {
             let r = try type(of: self).colorize(url: url, settings: self.settings, highlightBin: self.getEmbeddedHighlight(), dataDir: self.dataDir, rsrcEsc: self.rsrcEsc, dos2unixBin: self.bundle.path(forResource: "dos2unix", ofType: nil), highlightLanguages: self.highlightLanguages, extraCss: self.getGlobalCSS(), overridingSettings: nil, logFile: logFile, logOs: self.log)
@@ -65,7 +68,7 @@ class XPCLightRenderService: SCSHBaseXPCService, XPCLightRenderServiceProtocol {
             } else {
                 s += error.localizedDescription + "\n"
             }
-            if let log = try? String(contentsOf: logFile) {
+            if let logFile = logFile, let log = try? String(contentsOf: logFile) {
                 if settings.format == .html {
                     s += "<hr />log dump: \n<pre>\(log)</pre>\n"
                 } else {

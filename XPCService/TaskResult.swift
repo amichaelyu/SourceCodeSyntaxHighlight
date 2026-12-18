@@ -90,8 +90,16 @@ class ShellTask {
             }
         }
         
+        // Read stderr in parallel: a child that fills the stderr pipe while stdout is read would block forever.
+        var dataErr = Data()
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            dataErr = fileErr.readDataToEndOfFile()
+            errGroup.leave()
+        }
         let data = file.readDataToEndOfFile()
-        let dataErr = fileErr.readDataToEndOfFile()
+        errGroup.wait()
         
         task.waitUntilExit()
         

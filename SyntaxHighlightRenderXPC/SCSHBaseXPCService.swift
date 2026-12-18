@@ -265,24 +265,37 @@ class SCSHBaseXPCService: NSObject {
         ]) { (_, new) in new }
         
         /// Command to execute.
-        let cmd = "\(rsrcEsc)/highlight/colorize.sh".g_shell_quote() + " " + url.path.g_shell_quote()
+        let cmd: String
+        let result: ShellTask.TaskResult
         
-        try? "Executing \(cmd)".appendLine(to: custom_settings.logFile)
-        
-        if let logOs = logOs {
-            os_log(.debug, log: logOs, "cmd = %{public}@", cmd)
-            os_log(.debug, log: logOs, "env = %@", colorize.env)
+        if (colorize.env["preprocessorHL"] ?? "").isEmpty && (colorize.env["convertEOL"] ?? "").isEmpty && (colorize.env["useLSP"] ?? "").isEmpty {
+            // Nothing needs the shell: run highlight directly instead of sh, env, zsh, sed, cat and date.
+            cmd = colorize.highlight.g_shell_quote() + " " + url.path.g_shell_quote()
+            if let logOs = logOs {
+                os_log(.debug, log: logOs, "running highlight on %{public}@", url.path)
+            }
+            result = try self.runHighlight(url: url, colorize: colorize, maxData: custom_settings.maxData, logFile: custom_settings.logFile)
+        } else {
+            let script = "\(rsrcEsc)/highlight/colorize.sh"
+            cmd = script.g_shell_quote() + " " + url.path.g_shell_quote()
+            
+            try? "Executing \(cmd)".appendLine(to: custom_settings.logFile)
+            
+            if let logOs = logOs {
+                os_log(.debug, log: logOs, "cmd = %{public}@", cmd)
+                os_log(.debug, log: logOs, "env = %@", colorize.env)
+            }
+            
+            result = try ShellTask.runTask(command: "/bin/zsh", arguments: ["-f", script, url.path], env: colorize.env)
         }
-        
-        let result = try ShellTask.runTask(script: cmd, env: colorize.env)
             
         if result.exitCode != 0 {
             if let logOs = logOs {
-                os_log(.error, log: logOs, "Syntax Highlight: colorize.sh failed with exit code %d. Command was (%{public}@).", result.exitCode, cmd)
+                os_log(.error, log: logOs, "Syntax Highlight: highlight failed with exit code %d. Command was (%{public}@).", result.exitCode, cmd)
             }
-            try? "ERROR: colorize.sh failed with exit code \(result.exitCode): \(result.errorOutput() ?? "")".appendLine(to: custom_settings.logFile)
+            try? "ERROR: highlight failed with exit code \(result.exitCode): \(result.errorOutput() ?? "")".appendLine(to: custom_settings.logFile)
             
-            let e = SCSHError.shellError(cmd: cmd, exitCode: result.exitCode, stdOut: result.output() ?? "", stdErr: result.errorOutput() ?? "", message: "Syntax Highlight: colorize.sh failed with exit code \(result.exitCode). Command was (\(cmd)).\n\(result.errorOutput() ?? "")\n\(result.output() ?? "")")
+            let e = SCSHError.shellError(cmd: cmd, exitCode: result.exitCode, stdOut: result.output() ?? "", stdErr: result.errorOutput() ?? "", message: "Syntax Highlight: highlight failed with exit code \(result.exitCode). Command was (\(cmd)).\n\(result.errorOutput() ?? "")\n\(result.output() ?? "")")
             
             throw e
         } else {
@@ -758,5 +771,145 @@ img {
             // Remove the temporary log file.
             try? FileManager.default.removeItem(at: logFile)
         }
+    }
+}
+
+// MARK: - Direct highlight run
+
+extension SCSHBaseXPCService {
+    /// Run `highlight` on a file without the colorize.sh shell pipeline.
+    /// Handles the same cases as colorize.sh when there is no preprocessor, EOL conversion or language server:
+    /// the language guess, the data limit and the fallback to plain text.
+    class func runHighlight(url: URL, colorize: ColorizeArguments, maxData: UInt64, logFile: URL?) throws -> ShellTask.TaskResult {
+        var lang = colorize.env["syntaxHL"] ?? ""
+        if lang.isEmpty {
+            switch url.pathExtension {
+            case "graffle", "ps":
+                return ShellTask.TaskResult(output: Data(), error: Data("Unsupported file type.".utf8), exitCode: 1)
+            case "d":
+                lang = "make"
+            case "sql":
+                if let head = try? FileHandle(forReadingFrom: url), let data = try? head.read(upToCount: 16), data.starts(with: Data("SQLite format 3".utf8)) {
+                    // Skip binary sql databases.
+                    try? head.close()
+                    return ShellTask.TaskResult(output: Data(), error: Data("SQLite database.".utf8), exitCode: 1)
+                }
+                lang = "sql"
+            case "pch", "h":
+                let data = (try? FileHandle(forReadingFrom: url))?.readSome(upToCount: 1024 * 1024) ?? Data()
+                lang = data.range(of: Data("@interface".utf8)) != nil ? "objc" : "h"
+            default:
+                lang = url.pathExtension.isEmpty ? url.lastPathComponent : url.pathExtension
+            }
+        }
+        
+        var input = url
+        var temporaryInput: URL? = nil
+        defer {
+            if let u = temporaryInput {
+                try? FileManager.default.removeItem(at: u)
+            }
+        }
+        
+        let fileSize = UInt64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        if maxData > 0 && fileSize > maxData {
+            // Highlight only the first bytes, without copying the whole file.
+            guard let handle = try? FileHandle(forReadingFrom: url) else {
+                return ShellTask.TaskResult(output: Data(), error: Data("Unable to read the file.".utf8), exitCode: 1)
+            }
+            var data = handle.readSome(upToCount: Int(maxData))
+            try? handle.close()
+            data = data.trimmingIncompleteUTF8Suffix()
+            let comment = truncationComment(forLanguage: lang)
+            data.append(Data("\n\n\(comment.start) Output truncated: the file (\(fileSize) bytes) exceed the \(maxData) bytes limit. \(comment.end)\n\n".utf8))
+            
+            let u = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("colorize-" + UUID().uuidString)
+            try data.write(to: u)
+            temporaryInput = u
+            input = u
+            try? "Truncate data to \(maxData) bytes.".appendLine(to: logFile)
+        }
+        
+        var env = colorize.env
+        env["targetHL"] = url.path
+        
+        let extra = colorize.arguments.joined(separator: "•").components(separatedBy: "•").filter({ !$0.isEmpty })
+        let run = { (lang: String) throws -> ShellTask.TaskResult in
+            let arguments = ["-T", url.path, "--syntax=\(lang)", "--quiet", "--include-style", "--encoding=\(colorize.env["textEncoding"] ?? "UTF-8")"] + extra + ["--validate-input", "-i", input.path]
+            try? "Executing \(colorize.highlight) \(arguments.joined(separator: " "))".appendLine(to: logFile)
+            return try ShellTask.runTask(command: colorize.highlight, arguments: arguments, env: env)
+        }
+        
+        let result = try run(lang)
+        guard result.exitCode != 0, lang != "txt" else {
+            return result
+        }
+        try? "First try failed (\(result.exitCode)): \(result.errorOutput() ?? ""), second try with txt language…".appendLine(to: logFile)
+        return try run("txt")
+    }
+    
+    /// Comment delimiters used for the truncation notice (same table as colorize.sh).
+    class func truncationComment(forLanguage lang: String) -> (start: String, end: String) {
+        let styles: [(start: String, end: String, langs: String)] = [
+            ("\"", "", "abap4 abp abc express exp vimscript vim vimrc"),
+            ("(* ", " *)", "abnf ascend a4c delphi pas dpr ebnf ebnf2 innosetup iss lotos mod2 mod def mod3 m3 i3 oberon ooc ocaml ml mli polygen grm tex sty cls znn"),
+            ("//", "", "actionscript as ballerina bal bcpl biferno bfr bison y bnf c c++ cpp cxx cc h hh hxx hpp cu ceylon chpl clean icl clipper coldfusion cfc cfm csharp cs d dart dylan fame frink fsharp fs fsx fx go graphviz dot haxe hx hugo hug idl interlis ili java groovy grv jenkinsfile gradle js json kotlin kt less lindenscript lsl luban lbn maple mpl maya mel modelica mo nbc nemerle n nxc objc m os php php3 php4 php5 php6 pike pmod pov pure qml rpg rs sas scad scilab sci sce scss small sma solidity sol squirrel nut styl swift ts ttcn3 vala verilog v whiley yang"),
+            ("--", "", "ada adb ads a gnad agda alan i applescript eiffel e se euphoria ex exw wxu ew eu haskell hs lua ms mssql netrexx nrx oorexx pl1 ff fp pp rpp sf sp spb spp sps wp wf wpp wps wpb bdy spe rexx rex the rx snmp mib smisql sybase tsql vhd"),
+            ("#", "", "algol alg ampl dat run amtrix s4 s4t s4h hnd t4 awk bms boo cmake conf anacrontab crk crystal cr cs_block_regex docker dockerfile dts dtsi elixir exs fish fstab gdb gdscript gd hcl httpd icon icn informix 4gl julia jl ldif limbo b make mak mk makefile meson n3 ttl nt nasal nas nginx nim octave perl pl cgi pm plx plex po ps1 psl pyrex pyx python py q qmake pro qu r rnc ruby rb rjs gemfile rakefile s sh bash zsh ebuild eclass spec tcl wish itcl tcsh terraform toml yaml yml csh ksh"),
+            (";", "", "arc aspect was wud assembler asm a51 29k 68s 68x x86 autohotkey ahk autoit au3 blitzbasic bb clojure clj clp edn exapunks exa fasm inc felix flx idlang ini doxyfile desktop kdev3 jasmin j lisp cl clisp el lsp sbcl scom fas scm msl nbs nsis nsi nsh paradox sc purebasic pb pbi pbf rebol"),
+            ("rem", "", "arm bat cmd vb bas basic bi vbs"),
+            ("////", "////", "asciidoc"),
+            ("<!--", "-->", "asp aspx ashx ascx html xhtml twig jinja mxml slim svg xml sgm sgml nrm ent hdr hub dtd glade wml vxml tld csproj xsl ecf jnlp xsd resx xib storyboard"),
+            ("'", "", "avenue clearbasic cb gambas class lotus ls"),
+            ("%", "", "bibtex bib erlang hrl erl inc_luatex logtalk lgt matlab mercury oz ps"),
+            ("!", "", "charmm inp fortran90 f95 f90"),
+            ("/*", "*/", "chill chl css io pony spn"),
+            ("*", "", "cobol cob cbl"),
+            ("###", "###", "coffee"),
+            ("---", "", "diff patch"),
+            ("c.", "", "fortran77 f for ftn"),
+            ("<%--", "--%>", "jsp"),
+            ("\\", "", "miranda"),
+            ("\"", "\"", "smalltalk st gst sq"),
+            ("*", "", "snobol sno"),
+        ]
+        for style in styles where style.langs.split(separator: " ").contains(Substring(lang)) {
+            return (start: style.start, end: style.end)
+        }
+        return (start: "", end: "")
+    }
+}
+
+extension FileHandle {
+    /// Read up to `count` bytes, returning an empty data on error.
+    func readSome(upToCount count: Int) -> Data {
+        return (try? self.read(upToCount: count)) ?? Data()
+    }
+}
+
+extension Data {
+    /// Drop a UTF-8 sequence cut at the end of the data.
+    func trimmingIncompleteUTF8Suffix() -> Data {
+        guard !isEmpty else {
+            return self
+        }
+        var i = endIndex - 1
+        while i > startIndex && (self[i] & 0xC0) == 0x80 && endIndex - i < 4 {
+            i -= 1
+        }
+        let lead = self[i]
+        let expected: Int
+        if lead & 0x80 == 0 {
+            expected = 1
+        } else if lead & 0xE0 == 0xC0 {
+            expected = 2
+        } else if lead & 0xF0 == 0xE0 {
+            expected = 3
+        } else if lead & 0xF8 == 0xF0 {
+            expected = 4
+        } else {
+            return self
+        }
+        return endIndex - i < expected ? self[startIndex ..< i] : self
     }
 }

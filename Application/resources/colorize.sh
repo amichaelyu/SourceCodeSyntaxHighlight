@@ -76,17 +76,10 @@ else
     debug '# Install `gdate` with `brew install coreutils` to show the nanoseconds time stamp #'
 fi
 
-# Se il percorso del file viene passato tra doppi apici (che comportano l'espansione delle varibili che iniziano con $) è necessario proteggere nel valore i caratteri doppio apice e dollaro:
-# - protegge gli apici doppi " con \" e gli $ con \$.
-# - gli apici singoli ' non devono essere protetti dato che il percorso è racchiuso tra doppi apici.
-escaped_targetHL=$(echo ${targetHL} | sed "s/\"/\\\\\"/g;s/\\\$/\\\\\$/g")
-
-# Se il percorso del file viene passato tra apici singoli (che non comportano l'espansione delle varibili e l'interpretazione di caratteri speciali) è necessario proteggere nel valore il carattere apice singolo:
-# - protegge gli apici singoli ' sostituendoli con '"'"'
-# - gli apici doppi " e $ non devono essere protetti dato che il percorso è racchiuso tra apici singoli.
+# Quote the path for use between single quotes: replace ' with '"'"'
+# (parameter expansion instead of `echo | sed`, which forked two processes per preview).
 # https://stackoverflow.com/a/1250279/1409904
-# https://stackoverflow.com/a/42082956/1409904
-escaped_targetHL=$(echo ${targetHL} | sed "s/'/'\"'\"'/g")
+escaped_targetHL=${targetHL//\'/\'\"\'\"\'}
 
 
 # Reader used to get the contents of the target file.
@@ -176,7 +169,7 @@ go4it () {
         fi
         
         # get file size
-        bytes=$((`cat "$tmpfile" | wc -c` + 0))
+        bytes=$((`wc -c < "$tmpfile"` + 0))
         debug "Output take $bytes bytes."
         
         # Convert to number.
